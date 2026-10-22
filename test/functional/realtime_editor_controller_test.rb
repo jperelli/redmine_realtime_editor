@@ -3,7 +3,8 @@ require "#{File.dirname(__FILE__)}/../test_helper"
 class RealtimeEditorControllerTest < ActionController::TestCase
   fixtures :projects, :users, :email_addresses, :roles, :members, :member_roles,
            :trackers, :projects_trackers, :enabled_modules, :issue_statuses,
-           :enumerations, :issues, :journals, :journal_details
+           :enumerations, :issues, :journals, :journal_details,
+           :wikis, :wiki_pages, :wiki_contents, :wiki_content_versions
 
   KEY = 'issue:1:description'.freeze
 
@@ -161,6 +162,76 @@ class RealtimeEditorControllerTest < ActionController::TestCase
     assert_nil json['reset_by']
     assert_equal [], json['updates']
     assert_equal Issue.find(1).lock_version, doc.reload.record_version
+  end
+
+  WIKI = 'wiki:ecookbook:CookBook_documentation'.freeze
+
+  def change_wiki_page_outside_the_draft(text)
+    content = WikiPage.find(1).content
+    content.text = text
+    content.author = User.find(2)
+    content.save!
+    content.version
+  end
+
+  def test_wiki_draft_left_behind_is_dropped_once_the_page_changed_behind_its_back
+    sync(key: WIKI)
+    sync(key: WIKI, epoch: 1, since: 0, seed: 'QQ==', update: 'Qg==')
+    doc = RealtimeEditorDocument.find_by(doc_key: WIKI)
+    assert_equal WikiPage.find(1).content.version, doc.record_version
+    post :leave, params: { key: WIKI, client_id: 'tab-a' }
+
+    # Saved from a form that did not share this draft (a section edit, the
+    # API): the next editor starts from the saved text, not from the draft.
+    version = change_wiki_page_outside_the_draft('Saved from a section edit')
+    json = sync(key: WIKI, client_id: 'tab-b')
+    assert_equal 2, json['epoch']
+    assert_equal 'Saved from a section edit', json['saved_text']
+    assert_equal [], json['updates']
+    assert_equal 0, json['last_seq']
+    assert_equal version, doc.reload.record_version
+  end
+
+  def test_wiki_draft_somebody_is_still_writing_in_survives_a_change_to_the_page
+    sync(key: WIKI)
+    sync(key: WIKI, epoch: 1, since: 0, seed: 'QQ==', presence: '1')
+    change_wiki_page_outside_the_draft('Saved from a section edit')
+
+    json = sync(key: WIKI, epoch: 1, since: 1, presence: '1')
+    assert_equal 1, json['epoch']
+    assert_nil json['epoch_changed']
+
+    b = sync(key: WIKI, client_id: 'tab-b')
+    assert_equal 1, b['epoch']
+    assert_equal ['QQ=='], b['updates'].pluck('data')
+  end
+
+  def test_wiki_draft_survives_the_collaborative_save_of_the_page
+    sync(key: WIKI)
+    sync(key: WIKI, epoch: 1, since: 0, seed: 'QQ==')
+    doc = RealtimeEditorDocument.find_by(doc_key: WIKI)
+    post :leave, params: { key: WIKI, client_id: 'tab-a' }
+
+    from = doc.record_version
+    to = change_wiki_page_outside_the_draft('Saved from the shared form')
+    doc.record_save!(from, to)
+
+    json = sync(key: WIKI, client_id: 'tab-b')
+    assert_equal 1, json['epoch']
+    assert_equal ['QQ=='], json['updates'].pluck('data')
+    assert_equal to, json['synced_version']
+  end
+
+  def test_description_draft_left_behind_is_dropped_once_the_issue_changed_behind_its_back
+    sync
+    sync(epoch: 1, since: 0, seed: 'QQ==')
+    post :leave, params: { key: KEY, client_id: 'tab-a' }
+
+    Issue.find(1).update!(description: 'Changed through the API')
+    json = sync(client_id: 'tab-b')
+    assert_equal 2, json['epoch']
+    assert_equal 'Changed through the API', json['saved_text']
+    assert_equal [], json['updates']
   end
 
   def test_compaction

@@ -6,6 +6,9 @@ class RealtimeEditorController < ApplicationController
   before_action :find_target
   before_action :check_payload_size, only: :sync
 
+  # Text drafts whose record carries a version (see #rebase).
+  TEXT_KINDS = %w[issue_description wiki].freeze
+
   # Params:
   #   key        document key (see RedmineRealtimeEditor::DocumentKey)
   #   client_id  random id of the browser tab
@@ -22,7 +25,7 @@ class RealtimeEditorController < ApplicationController
     doc = RealtimeEditorDocument.for_key(@target.key)
     maybe_cleanup
     doc.reset! if doc.last_seq.positive? && doc.stale? && doc.active_presences.none?
-    doc.rebase!(@target.version) if @target.kind == 'issue_attributes'
+    rebase(doc)
 
     epoch_changed = params[:epoch].present? && params[:epoch].to_i != doc.epoch
     since = epoch_changed ? 0 : params[:since].to_i
@@ -87,6 +90,21 @@ class RealtimeEditorController < ApplicationController
     return if %i[update seed snapshot].all? { |p| params[p].to_s.bytesize <= max }
 
     render json: { 'error' => 'payload too large' }, status: 413
+  end
+
+  # The field map must follow the issue exactly, so it is dropped as soon as
+  # the issue moved on without a collaborative save. A text draft left behind
+  # (editor opened and abandoned, 30 minutes of lifetime) is dropped the same
+  # way, but only once nobody holds it any more: an editor still writing keeps
+  # the draft (Redmine's conflict check covers the save) while a joining client
+  # starts from the saved text instead of a draft that predates it. This is
+  # what happens when a wiki section is saved: the whole-page draft and the
+  # other sections' drafts never saw that save.
+  def rebase(doc)
+    case @target.kind
+    when 'issue_attributes' then doc.rebase!(@target.version)
+    when *TEXT_KINDS then doc.rebase!(@target.version) if doc.active_presences.none?
+    end
   end
 
   def presence_wanted?

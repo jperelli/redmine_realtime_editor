@@ -937,6 +937,7 @@
     var controller = new AbortController();
     controller.waiting = waiting;
     this.inflight = controller;
+    this.announced = true;
 
     fetch(config.syncUrl, {
       method: 'POST',
@@ -1096,8 +1097,11 @@
     }).catch(function () {});
   };
 
+  // Also sent when the first sync never answered (Monaco taking over the
+  // textarea stops the plain session right away): the server may already
+  // hold a presence row for this client id.
   Session.prototype.leave = function () {
-    if (this.epoch === null) return;
+    if (!this.announced) return;
     var body = new FormData();
     body.append('key', this.key);
     body.append('client_id', this.clientId);
@@ -1445,6 +1449,7 @@
     var controller = new AbortController();
     controller.waiting = waiting;
     this.inflight = controller;
+    this.announced = true;
 
     fetch(config.syncUrl, {
       method: 'POST',

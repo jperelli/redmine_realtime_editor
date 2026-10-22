@@ -28,7 +28,7 @@ Each browser tab runs a [Yjs](https://yjs.dev/) document bound to the textarea (
 
 The other issue fields share one more document per form: a Yjs map *field name => value* bound to the native inputs and selects of `#all_attributes`, last write wins per field. Writing a remote value into a control fires its `change` event, so Redmine's own behaviour (refreshing the form when status, tracker or project change) runs as if the user had picked it; the plugin re-applies the shared values once the refreshed form arrives.
 
-The draft is transient: when the field is saved through Redmine's normal form, the text lands where it always did (issue, journal, wiki content) and the draft is reset or its version hint updated. The field map is dropped as soon as the issue changes without going through a collaborative form (API, bulk edit). Drafts nobody touches for 30 minutes (configurable) are discarded on the next request, so no cleanup task is needed.
+The draft is transient: when the field is saved through Redmine's normal form, the text lands where it always did (issue, journal, wiki content) and the draft is reset or its version hint updated. The field map is dropped as soon as the issue changes without going through a collaborative form (API, bulk edit); a text draft (description, wiki page or section) that predates such a change is dropped as soon as nobody is editing in it, so the next editor starts from the saved text (editors still writing keep their draft and Redmine's conflict check covers their save). Drafts nobody touches for 30 minutes (configurable) are discarded on the next request, so no cleanup task is needed.
 
 ### Long polling
 

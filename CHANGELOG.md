@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- Wiki: after a save made from another form of the same page (typically "Edit this section", also the API), opening the editor showed a shared draft that predated that save instead of the saved text, so the section edit was visible on the page but missing in edit mode (reported by Damduck Yu). Drafts of issue descriptions and wiki pages are now dropped, like the issue field map already was, when the record moved on without a collaborative save and nobody holds the draft any more; editors still writing keep theirs (Redmine's conflict check covers their save).
+- The plain-textarea session that the Monaco Editor plugin replaces on page load left its presence row behind for 45 seconds (its first sync was still in flight when it was stopped, so it never sent `leave`), which kept abandoned drafts alive for that long.
+
 ## v0.2.1 - 2026-10-12
 
 ### Fixes
