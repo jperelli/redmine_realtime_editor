@@ -159,6 +159,25 @@ class RealtimeEditorHooksTest < Redmine::IntegrationTest
     assert_equal before + 1, page.content.reload.version
   end
 
+  def test_saving_a_wiki_section_publishes_the_new_version_on_the_page_doc
+    with_settings text_formatting: 'textile' do
+      page = WikiPage.find_by(title: 'Page_with_sections')
+      key = 'wiki:ecookbook:Page_with_sections'
+      doc = RealtimeEditorDocument.for_key(key)
+      doc.append!('QQ==', 2)
+      before = page.content.version
+      _body, section_hash = Redmine::WikiFormatting.formatter.new(page.content.text).get_section(2)
+
+      put '/projects/ecookbook/wiki/Page_with_sections',
+          params: { content: { text: "h2. Edited section\n\nNew content", version: before },
+                    section: '2', section_hash: section_hash,
+                    realtime_editor_docs: [key] }
+      assert_redirected_to '/projects/ecookbook/wiki/Page_with_sections#section-2'
+      assert_equal [before, before + 1], [doc.reload.synced_from_version, doc.synced_version]
+      assert_equal before + 1, page.content.reload.version
+    end
+  end
+
   def test_docs_of_unrelated_records_are_ignored
     doc = RealtimeEditorDocument.for_key('issue:2:notes')
     doc.append!('QQ==', 2)

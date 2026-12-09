@@ -50,6 +50,7 @@ class RealtimeEditorController < ApplicationController
       payload['reset_by'] = doc.reset_by&.name
     end
     payload['saved_text'] = @target.saved_text if joining
+    attach_wiki_section(payload, doc, joining)
     payload['synced_version'] = doc.synced_version
     payload['synced_from_version'] = doc.synced_from_version
     payload['presences'] = doc.active_presences.where.not(client_id: client_id).map(&:as_json)
@@ -97,14 +98,23 @@ class RealtimeEditorController < ApplicationController
   # (editor opened and abandoned, 30 minutes of lifetime) is dropped the same
   # way, but only once nobody holds it any more: an editor still writing keeps
   # the draft (Redmine's conflict check covers the save) while a joining client
-  # starts from the saved text instead of a draft that predates it. This is
-  # what happens when a wiki section is saved: the whole-page draft and the
-  # other sections' drafts never saw that save.
+  # starts from the saved text instead of a draft that predates it.
   def rebase(doc)
     case @target.kind
     when 'issue_attributes' then doc.rebase!(@target.version)
     when *TEXT_KINDS then doc.rebase!(@target.version) if doc.active_presences.none?
     end
+  end
+
+  def attach_wiki_section(payload, doc, joining)
+    return unless @target.kind == 'wiki' && params[:section].present?
+    return unless joining || doc.synced_version.present?
+
+    info = RedmineRealtimeEditor::DocumentKey.wiki_section_info(@target.saved_text, params[:section])
+    return unless info
+
+    payload['section_range'] = info[:range] if joining
+    payload['section_hash'] = info[:hash]
   end
 
   def presence_wanted?

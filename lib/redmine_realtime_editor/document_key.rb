@@ -7,8 +7,8 @@ module RedmineRealtimeEditor
   #   issue:123:attributes         every other field of the issue #123 edit form
   #   issue:123:notes              the "Notes" field on the issue #123 edit form
   #   journal:456:notes            inline editing of journal #456
-  #   wiki:<project>:<Title>       wiki page (may not exist yet)
-  #   wiki:<project>:<Title>/3     section 3 of a wiki page
+  #   wiki:<project>:<Title>       wiki page (may not exist yet; section edits
+  #                                share this same document and slice their range)
   #
   # Access is decided with the same checks Redmine applies to the form itself,
   # so the plugin does not add permissions of its own.
@@ -23,6 +23,32 @@ module RedmineRealtimeEditor
     # not allowed to edit the field.
     def self.resolve(key, user = User.current)
       new(key.to_s, user).resolve
+    end
+
+    # Returns { range: [start_utf16, end_utf16], hash: md5 } for +section+ in
+    # +text+, or nil when section editing is unsupported or the section is
+    # missing. Offsets are UTF-16 code units against LF-normalized text
+    # (matching Yjs / JS strings); the hash matches Redmine's stored text.
+    def self.wiki_section_info(text, section)
+      index = section.to_i
+      return nil unless index.positive? && Redmine::WikiFormatting.supports_section_edit?
+
+      raw = text.to_s
+      normalized = raw.gsub(/\r\n?/, "\n")
+      before, body, _after = Redmine::WikiFormatting.formatter.new(normalized).extract_sections(index)
+      return nil if body.blank?
+
+      search_from = before.empty? ? 0 : (normalized.index(before)&.+(before.length) || 0)
+      start_char = normalized.index(body, search_from)
+      return nil unless start_char
+
+      _raw_body, section_hash = Redmine::WikiFormatting.formatter.new(raw).get_section(index)
+      start_utf16 = utf16_length(normalized[0, start_char])
+      { range: [start_utf16, start_utf16 + utf16_length(body)], hash: section_hash }
+    end
+
+    def self.utf16_length(str)
+      str.encode('UTF-16LE').bytesize / 2
     end
 
     def initialize(key, user)
@@ -76,28 +102,19 @@ module RedmineRealtimeEditor
       Target.new(key: @key, kind: 'journal_notes', saved_text: journal.notes.to_s, version: nil, record: journal)
     end
 
-    def wiki(project_identifier, title_and_section)
-      return nil unless Settings.enabled?(:wiki) && title_and_section.present?
+    def wiki(project_identifier, title)
+      return nil unless Settings.enabled?(:wiki) && title.present? && !title.include?('/')
 
       project = Project.visible(@user).find_by(identifier: project_identifier.to_s)
       wiki = project&.wiki
       return nil unless wiki && @user.allowed_to?(:edit_wiki_pages, project)
 
-      title, section = title_and_section.split('/', 2)
       page = wiki.find_page(title)
       return nil if page && !page.editable_by?(@user)
       return nil if page.nil? && title.length > 255
 
       content = page&.content
-      text = content&.text.to_s
-      text = section_text(text, section) if section
-      Target.new(key: @key, kind: 'wiki', saved_text: text, version: content&.version, record: page)
-    end
-
-    def section_text(text, section)
-      return text unless Redmine::WikiFormatting.supports_section_edit?
-
-      Redmine::WikiFormatting.formatter.new(text).get_section(section.to_i).first.to_s
+      Target.new(key: @key, kind: 'wiki', saved_text: content&.text.to_s, version: content&.version, record: page)
     end
   end
 end

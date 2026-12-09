@@ -206,6 +206,44 @@ class RealtimeEditorControllerTest < ActionController::TestCase
     assert_equal ['QQ=='], b['updates'].pluck('data')
   end
 
+  def test_wiki_section_shares_the_page_document_and_returns_range_and_hash
+    with_settings text_formatting: 'textile' do
+      key = 'wiki:ecookbook:Page_with_sections'
+      page = WikiPage.find_by(title: 'Page_with_sections')
+
+      # Full-page editor joins and seeds the page document.
+      sync(key: key, client_id: 'full-tab')
+      sync(key: key, client_id: 'full-tab', epoch: 1, since: 0, seed: 'U0VFRA==', presence: '1')
+
+      # Section editor joins the exact same document with section=2.
+      sec = sync(key: key, client_id: 'sec-tab', section: '2')
+      assert_equal 1, sec['epoch']
+      assert_equal ['U0VFRA=='], sec['updates'].pluck('data')
+      assert_equal ['full-tab'], sec['presences'].pluck('client_id')
+      assert_equal 2, sec['section_range'].length
+      expected_hash = Redmine::WikiFormatting.formatter.new(page.content.text).get_section(2).last
+      assert_equal expected_hash, sec['section_hash']
+
+      # Subsequent idle poll without a collaborative save omits section_range and section_hash.
+      poll = sync(key: key, client_id: 'sec-tab', epoch: 1, since: 1, section: '2')
+      assert_nil poll['section_range']
+      assert_nil poll['section_hash']
+
+      # After a collaborative save, section_hash is returned so peers can submit without conflict.
+      doc = RealtimeEditorDocument.find_by(doc_key: key)
+      from = page.content.version
+      formatter = Redmine::WikiFormatting.formatter.new(page.content.text)
+      page.content.text = formatter.update_section(2, "h2. Updated\n\nBody")
+      page.content.author = User.find(2)
+      page.content.save!
+      doc.record_save!(from, page.content.version)
+
+      after = sync(key: key, client_id: 'sec-tab', epoch: 1, since: 1, section: '2')
+      assert_equal page.content.version, after['synced_version']
+      assert_equal Redmine::WikiFormatting.formatter.new(page.content.text).get_section(2).last, after['section_hash']
+    end
+  end
+
   def test_wiki_draft_survives_the_collaborative_save_of_the_page
     sync(key: WIKI)
     sync(key: WIKI, epoch: 1, since: 0, seed: 'QQ==')

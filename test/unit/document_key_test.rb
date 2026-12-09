@@ -84,9 +84,38 @@ class DocumentKeyTest < ActiveSupport::TestCase
     assert_nil target.record
     assert_nil target.version
 
-    section = resolve('wiki:ecookbook:Page_with_sections/2')
-    assert_equal 'wiki', section.kind
-    assert_includes WikiPage.find_by(title: 'Page_with_sections').content.text, section.saved_text.strip
+    # Section editors share the page key; legacy /section keys are rejected.
+    assert_nil resolve('wiki:ecookbook:Page_with_sections/2')
+
+    with_settings text_formatting: 'textile' do
+      page = WikiPage.find_by(title: 'Page_with_sections')
+      info = RedmineRealtimeEditor::DocumentKey.wiki_section_info(page.content.text, 2)
+      assert_not_nil info
+      normalized = page.content.text.gsub(/\r\n?/, "\n")
+      expected_body, expected_hash = Redmine::WikiFormatting.formatter.new(page.content.text).get_section(2)
+      assert_equal expected_body.gsub(/\r\n?/, "\n"), normalized[info[:range][0]...info[:range][1]]
+      assert_equal expected_hash, info[:hash]
+      assert_nil RedmineRealtimeEditor::DocumentKey.wiki_section_info(page.content.text, 99)
+    end
+  end
+
+  def test_wiki_section_info_utf16_and_crlf
+    with_settings text_formatting: 'common_mark' do
+      raw = "# Title\r\n\r\nIntro 😀\r\n\r\n## Same\r\n\r\nDup\r\n\r\n## Same\r\n\r\nDup"
+      info2 = RedmineRealtimeEditor::DocumentKey.wiki_section_info(raw, 2)
+      info3 = RedmineRealtimeEditor::DocumentKey.wiki_section_info(raw, 3)
+      assert_not_nil info2
+      assert_not_nil info3
+      assert_operator info3[:range][0], :>, info2[:range][1], 'duplicate sections resolve to distinct ranges'
+
+      # Emoji takes 2 UTF-16 code units; verify JS-style UTF-16 slicing.
+      utf16 = raw.gsub(/\r\n?/, "\n").encode('UTF-16LE')
+      slice2 = utf16.byteslice(info2[:range][0] * 2, (info2[:range][1] - info2[:range][0]) * 2).encode('UTF-8')
+      assert_equal "## Same\n\nDup", slice2
+
+      _body, expected_hash = Redmine::WikiFormatting.formatter.new(raw).get_section(2)
+      assert_equal expected_hash, info2[:hash], 'hash matches raw CRLF text stored by Redmine'
+    end
   end
 
   def test_disabled_targets

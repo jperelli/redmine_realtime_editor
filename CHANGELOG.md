@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- Wiki: "Edit this section" now shares the page's collaborative document (`wiki:<project>:<Title>`) by slicing the section range with Yjs relative positions, instead of using a separate per-section document. Users editing a section and users editing the full page now see each other's presence, edits, and carets live; saving a section updates `section_hash` for peers so both can save without a stale-section conflict; and section edits are immediately present when opening full-page "Edit" even while another user still has "Edit" open.
+
 ## v0.2.2 - 2026-10-22
 
 ### Fixes

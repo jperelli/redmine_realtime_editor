@@ -567,12 +567,13 @@
       m = action.match(/\/projects\/([^/]+)\/wiki\/([^/?#]+)/);
       if (!m) return null;
       var section = form.querySelector('input[name="section"]');
-      var key = 'wiki:' + decodeURIComponent(m[1]) + ':' + decodeURIComponent(m[2]);
-      if (section && section.value) key += '/' + section.value;
+      var sectionVal = section && section.value ? section.value : null;
       return {
-        key: key,
+        key: 'wiki:' + decodeURIComponent(m[1]) + ':' + decodeURIComponent(m[2]),
         kind: 'wiki',
-        versionField: section ? null : form.querySelector('input[name="content[version]"]')
+        section: sectionVal,
+        versionField: form.querySelector('input[name="content[version]"]'),
+        sectionHashField: sectionVal ? form.querySelector('input[name="section_hash"]') : null
       };
     }
     return null;
@@ -596,7 +597,11 @@
     this.key = info.key;
     this.kind = info.kind;
     this.presenceOnly = !!info.presenceOnly;
+    this.section = info.section || null;
     this.versionField = info.versionField;
+    this.sectionHashField = info.sectionHashField || null;
+    this.sectionStartRel = null;
+    this.sectionEndRel = null;
     this.clientId = randomId();
     this.epoch = null;
     this.since = 0;
@@ -695,12 +700,79 @@
 
   // --- Yjs <-> textarea
 
-  Session.prototype.rebuildDoc = function (savedText, updates, keepLocalText) {
+  Session.prototype.pinSection = function (start, end) {
+    var len = this.ytext.length;
+    var s = Math.max(0, Math.min(len, start));
+    var e = Math.max(s, Math.min(len, end));
+    this.sectionStartRel = Y.createRelativePositionFromTypeIndex(this.ytext, s, -1);
+    this.sectionEndRel = Y.createRelativePositionFromTypeIndex(this.ytext, e, 0);
+  };
+
+  Session.prototype.sectionBounds = function () {
+    if (!this.section || !this.doc) return null;
+    var start = this.sectionStartRel ? Y.createAbsolutePositionFromRelativePosition(this.sectionStartRel, this.doc) : null;
+    var end = this.sectionEndRel ? Y.createAbsolutePositionFromRelativePosition(this.sectionEndRel, this.doc) : null;
+    var len = this.ytext.length;
+    var s = start && start.type === this.ytext ? Math.max(0, Math.min(len, start.index)) : 0;
+    var e = end && end.type === this.ytext ? Math.max(s, Math.min(len, end.index)) : len;
+    return { start: s, end: e };
+  };
+
+  Session.prototype.sectionOffset = function () {
+    var bounds = this.sectionBounds();
+    return bounds ? bounds.start : 0;
+  };
+
+  Session.prototype.sliceText = function () {
+    var full = this.ytext.toString();
+    var bounds = this.sectionBounds();
+    return bounds ? full.slice(bounds.start, bounds.end) : full;
+  };
+
+  Session.prototype.seedEmptyDoc = function () {
+    // Empty log: seed it with the saved text. Deterministic client id and a
+    // single insert make concurrent seeds by other browsers identical.
+    var seedDoc = new Y.Doc();
+    seedDoc.clientID = hash32(this.savedText);
+    if (this.savedText.length) seedDoc.getText('text').insert(0, this.savedText);
+    this.seedUpdate = Y.encodeStateAsUpdate(seedDoc);
+    seedDoc.destroy();
+    Y.applyUpdate(this.doc, this.seedUpdate, 'seed');
+  };
+
+  Session.prototype.applySectionUpdates = function (updates, sectionRange) {
+    if (updates.length === 0) {
+      this.seedEmptyDoc();
+      this.pinSection(sectionRange[0], sectionRange[1]);
+      return;
+    }
+    // Pin relative bounds against the uncompacted seed so every subsequent
+    // remote edit shifts the section boundaries accurately.
+    this.applyRemoteUpdates([updates[0]]);
+    if (this.ytext.toString() === this.savedText) {
+      this.pinSection(sectionRange[0], sectionRange[1]);
+      this.applyRemoteUpdates(updates.slice(1));
+      return;
+    }
+    this.applyRemoteUpdates(updates.slice(1));
+    var draft = this.ytext.toString();
+    var savedSlice = this.savedText.slice(sectionRange[0], sectionRange[1]);
+    var idx = savedSlice ? draft.indexOf(savedSlice) : -1;
+    if (idx >= 0) {
+      this.pinSection(idx, idx + savedSlice.length);
+    } else {
+      this.pinSection(sectionRange[0], sectionRange[1]);
+    }
+  };
+
+  Session.prototype.rebuildDoc = function (savedText, updates, keepLocalText, sectionRange) {
     var self = this;
     var local = this.editor.getValue();
     if (this.doc) this.doc.destroy();
     this.pending = [];
     this.seedUpdate = null;
+    this.sectionStartRel = null;
+    this.sectionEndRel = null;
     // Textareas normalise line endings to \n; Redmine stores what the browser
     // submitted (\r\n), so compare like with like.
     this.savedText = savedText == null ? '' : savedText.replace(/\r\n?/g, '\n');
@@ -711,33 +783,31 @@
     this.doc.on('update', function (update, origin) {
       if (self.isLocalOrigin(origin)) self.pending.push(update);
     });
-    this.ytext.observe(function (event, txn) {
-      if (txn.origin === 'local') return;
-      self.applyRemoteDelta(event.delta);
-      if (self.undoManager && txn.origin === self.undoManager) self.editor.setCaret(deltaEnd(event.delta));
-    });
 
-    this.applyRemoteUpdates(updates);
-
-    if (updates.length === 0) {
-      // Empty log: seed it with the saved text. Deterministic client id and a
-      // single insert make concurrent seeds by other browsers identical.
-      var seedDoc = new Y.Doc();
-      seedDoc.clientID = hash32(this.savedText);
-      if (this.savedText.length) seedDoc.getText('text').insert(0, this.savedText);
-      this.seedUpdate = Y.encodeStateAsUpdate(seedDoc);
-      seedDoc.destroy();
-      Y.applyUpdate(this.doc, this.seedUpdate, 'seed');
+    if (this.section && sectionRange) {
+      this.applySectionUpdates(updates, sectionRange);
+    } else {
+      this.applyRemoteUpdates(updates);
+      if (updates.length === 0) this.seedEmptyDoc();
     }
 
-    var draft = this.ytext.toString();
-    if (keepLocalText && local !== this.savedText && draft === this.savedText) {
+    this.ytext.observe(function (event, txn) {
+      if (txn.origin === 'local') return;
+      var applied = self.applyRemoteDelta(event.delta);
+      if (applied && self.undoManager && txn.origin === self.undoManager) self.editor.setCaret(deltaEnd(applied));
+    });
+
+    var savedSlice = this.section && sectionRange
+      ? this.savedText.slice(sectionRange[0], sectionRange[1])
+      : this.savedText;
+    var draft = this.sliceText();
+    if (keepLocalText && local !== savedSlice && draft === savedSlice) {
       // Typed before we connected: keep it.
       this.editor.setValue(local);
       this.pushLocalChanges();
     } else {
       this.editor.setValue(draft);
-      if (draft !== this.savedText) this.showNotice(t.draft_loaded);
+      if (draft !== savedSlice) this.showNotice(t.draft_loaded);
     }
     if (this.undoManager) this.undoManager.clear();
   };
@@ -770,8 +840,25 @@
   };
 
   Session.prototype.applyRemoteDelta = function (delta) {
-    this.editor.applyDelta(delta, this.ytext.toString());
+    if (!this.section) {
+      this.editor.applyDelta(delta, this.ytext.toString());
+      this.renderCarets();
+      return delta;
+    }
+    var slice = this.sliceText();
+    var current = this.editor.getValue();
+    if (slice === current) {
+      this.renderCarets();
+      return null;
+    }
+    var d = diffStrings(current, slice);
+    var localDelta = [];
+    if (d.index) localDelta.push({ retain: d.index });
+    if (d.remove) localDelta.push({ delete: d.remove });
+    if (d.insert) localDelta.push({ insert: d.insert });
+    this.editor.applyDelta(localDelta, slice);
     this.renderCarets();
+    return localDelta;
   };
 
   // --- carets
@@ -782,9 +869,10 @@
     if (!this.ytext) return null;
     var sel = this.editor.selection();
     if (!sel.focused && Date.now() - this.blurredAt > CURSOR_LINGER_MS) return null;
-    var cursor = { h: Y.relativePositionToJSON(Y.createRelativePositionFromTypeIndex(this.ytext, sel.head)) };
+    var offset = this.sectionOffset();
+    var cursor = { h: Y.relativePositionToJSON(Y.createRelativePositionFromTypeIndex(this.ytext, offset + sel.head)) };
     if (sel.anchor !== sel.head) {
-      cursor.a = Y.relativePositionToJSON(Y.createRelativePositionFromTypeIndex(this.ytext, sel.anchor));
+      cursor.a = Y.relativePositionToJSON(Y.createRelativePositionFromTypeIndex(this.ytext, offset + sel.anchor));
     }
     return JSON.stringify(cursor);
   };
@@ -825,21 +913,31 @@
     var carets = [];
     var now = Date.now();
     var nextFade = Infinity;
+    var bounds = this.sectionBounds();
     for (var i = 0; i < this.remoteCarets.length; i++) {
       var c = this.remoteCarets[i];
       var head = Y.createAbsolutePositionFromRelativePosition(c.head, this.doc);
       if (!head || head.type !== this.ytext) continue;
       var anchor = c.anchor ? Y.createAbsolutePositionFromRelativePosition(c.anchor, this.doc) : null;
       var other = anchor && anchor.type === this.ytext ? anchor.index : head.index;
+      var from = Math.min(head.index, other);
+      var to = Math.max(head.index, other);
+      var headIndex = head.index;
+      if (bounds) {
+        if (to < bounds.start || from > bounds.end) continue;
+        from = Math.max(bounds.start, from) - bounds.start;
+        to = Math.min(bounds.end, to) - bounds.start;
+        headIndex = Math.max(bounds.start, Math.min(bounds.end, headIndex)) - bounds.start;
+      }
       var fadeAt = c.movedAt + CARET_LABEL_MS;
       if (fadeAt > now) nextFade = Math.min(nextFade, fadeAt);
       carets.push({
         name: c.name,
         color: c.color,
         quiet: fadeAt <= now,
-        head: head.index,
-        from: Math.min(head.index, other),
-        to: Math.max(head.index, other)
+        head: headIndex,
+        from: from,
+        to: to
       });
     }
     this.editor.renderCarets(this.editor.getValue(), carets);
@@ -854,11 +952,12 @@
   Session.prototype.applyLocalChanges = function (changes) {
     if (!this.doc) return;
     var ytext = this.ytext;
+    var offset = this.sectionOffset();
     this.doc.transact(function () {
       for (var i = 0; i < changes.length; i++) {
         var c = changes[i];
-        if (c.remove) ytext.delete(c.index, c.remove);
-        if (c.insert) ytext.insert(c.index, c.insert);
+        if (c.remove) ytext.delete(offset + c.index, c.remove);
+        if (c.insert) ytext.insert(offset + c.index, c.insert);
       }
     }, 'local');
   };
@@ -867,14 +966,15 @@
   // edit. Also catches changes made without an input event (toolbar buttons).
   Session.prototype.pushLocalChanges = function () {
     if (!this.doc) return;
-    var current = this.ytext.toString();
+    var current = this.sliceText();
     var value = this.editor.getValue();
     if (current === value) return;
     var d = diffStrings(current, value);
     var ytext = this.ytext;
+    var offset = this.sectionOffset();
     this.doc.transact(function () {
-      if (d.remove) ytext.delete(d.index, d.remove);
-      if (d.insert) ytext.insert(d.index, d.insert);
+      if (d.remove) ytext.delete(offset + d.index, d.remove);
+      if (d.insert) ytext.insert(offset + d.index, d.insert);
     }, 'local');
   };
 
@@ -911,6 +1011,7 @@
 
     var body = new URLSearchParams();
     body.set('key', this.key);
+    if (this.section) body.set('section', this.section);
     body.set('client_id', this.clientId);
     body.set('since', String(this.since));
     body.set('presence', '1');
@@ -976,11 +1077,15 @@
       return;
     }
     if (!wasJoined || json.epoch_changed) {
+      if (this.section && !json.section_range) {
+        this.stop('section_missing');
+        return;
+      }
       this.epoch = json.epoch;
       this.since = json.last_seq || 0;
       if (!this.presenceOnly) {
         // After a reset (somebody saved) the local text is stale by definition.
-        this.rebuildDoc(json.saved_text, json.updates || [], !wasJoined);
+        this.rebuildDoc(json.saved_text, json.updates || [], !wasJoined, json.section_range);
         if (wasJoined) this.showNotice(t.reset);
       }
     } else if (!this.presenceOnly) {
@@ -991,7 +1096,7 @@
     this.others = (json.presences || []).filter(function (p) { return p.user_id !== config.userId; });
     this.renderPeers();
     this.rememberRemoteCarets();
-    if (!this.presenceOnly) this.bumpVersion(json.synced_from_version, json.synced_version);
+    if (!this.presenceOnly) this.bumpVersion(json.synced_from_version, json.synced_version, json.section_hash);
   };
 
   // The text everybody was writing has just been posted as a comment by +name+.
@@ -1019,11 +1124,14 @@
   // form rendered at the version that save started from; anything older may
   // carry stale values of other fields and must go through Redmine's conflict
   // page.
-  Session.prototype.bumpVersion = function (from, to) {
+  Session.prototype.bumpVersion = function (from, to, sectionHash) {
     if (to == null || !this.versionField) return;
     var current = parseInt(this.versionField.value, 10);
     if (from != null && current !== from) return;
-    if (current < to) this.versionField.value = String(to);
+    if (current < to) {
+      this.versionField.value = String(to);
+      if (this.sectionHashField && sectionHash) this.sectionHashField.value = sectionHash;
+    }
   };
 
   Session.prototype.renderPeers = function () {
@@ -1060,6 +1168,7 @@
     if (this.inflight) this.inflight.abort();
     var body = new URLSearchParams();
     body.set('key', this.key);
+    if (this.section) body.set('section', this.section);
     body.set('client_id', this.clientId);
     body.set('epoch', String(this.epoch));
     body.set('since', String(this.since));
